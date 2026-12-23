@@ -1,0 +1,1838 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Rathouse Kart Riot — Rooftop Grand Prix</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    background: #12082b;
+    font-family: "Trebuchet MS", "Segoe UI", Verdana, sans-serif;
+    -webkit-user-select: none; user-select: none;
+    touch-action: none;
+  }
+  #wrap {
+    position: fixed; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+    background:
+      radial-gradient(1200px 600px at 50% -10%, #3b1d6e 0%, transparent 60%),
+      radial-gradient(900px 500px at 85% 110%, #0e4d5c 0%, transparent 55%),
+      #12082b;
+  }
+  canvas {
+    display: block;
+    box-shadow: 0 24px 80px rgba(0,0,0,.65), 0 0 0 3px rgba(255,209,102,.25);
+    border-radius: 10px;
+    background: #1b0f3a;
+  }
+  .touch {
+    position: fixed; z-index: 5;
+    width: 72px; height: 72px; border-radius: 50%;
+    border: 2px solid rgba(255,255,255,.55);
+    background: rgba(20,10,50,.45);
+    color: #fff; font-size: 28px; font-weight: 800;
+    display: none; align-items: center; justify-content: center;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .touch.on { background: rgba(255,170,40,.65); }
+  #tLeft  { left: 14px;  bottom: 96px; }
+  #tRight { left: 100px; bottom: 96px; }
+  #tGas   { right: 14px; bottom: 96px; width: 84px; height: 84px; font-size: 15px; }
+  #tItem  { right: 112px; bottom: 100px; font-size: 14px; }
+  body.touchy .touch { display: flex; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="1280" height="720"></canvas></div>
+<div class="touch" id="tLeft">&#9664;</div>
+<div class="touch" id="tRight">&#9654;</div>
+<div class="touch" id="tItem">ITEM</div>
+<div class="touch" id="tGas">GO!</div>
+<script>
+"use strict";
+/* =====================================================================
+   RATHOUSE KART RIOT — Rooftop Grand Prix
+   A complete kart racer in one file: 8 racers, 3 laps, items, drift
+   mini-turbos, coins, a moonlit rooftop circuit and a podium finish.
+   No network, no assets — every pixel and sound is made right here.
+   ===================================================================== */
+
+const cv = document.getElementById("cv");
+const ctx = cv.getContext("2d");
+const W = 1280, H = 720;
+
+function fitCanvas() {
+  const s = Math.min(window.innerWidth / W, window.innerHeight / H);
+  cv.style.width = Math.floor(W * s) + "px";
+  cv.style.height = Math.floor(H * s) + "px";
+}
+window.addEventListener("resize", fitCanvas);
+fitCanvas();
+if ("ontouchstart" in window) document.body.classList.add("touchy");
+
+/* ----------------------------- utilities ----------------------------- */
+const clamp = (v, a, b) => v < a ? a : (v > b ? b : v);
+const lerp = (a, b, t) => a + (b - a) * t;
+const TAU = Math.PI * 2;
+function fmtTime(ms) {
+  if (!isFinite(ms) || ms == null) return "--:--.-";
+  const m = Math.floor(ms / 60000);
+  const s = Math.floor(ms / 1000) % 60;
+  const d = Math.floor(ms / 100) % 10;
+  return m + ":" + String(s).padStart(2, "0") + "." + d;
+}
+// Deterministic little RNG so screenshots and item rolls are stable.
+let seed = 20261223;
+function rnd() {
+  seed = (seed * 1664525 + 1013904223) >>> 0;
+  return seed / 4294967296;
+}
+function rr(a, b) { return a + rnd() * (b - a); }
+function pick(arr) { return arr[Math.floor(rnd() * arr.length)]; }
+
+/* ------------------------------- audio ------------------------------- */
+const AudioBox = {
+  ac: null, master: null, engineOsc: null, engineGain: null, muted: false,
+  init() {
+    if (this.ac) { if (this.ac.state === "suspended") this.ac.resume(); return; }
+    try {
+      this.ac = new (window.AudioContext || window.webkitAudioContext)();
+      this.master = this.ac.createGain();
+      this.master.gain.value = 0.5;
+      this.master.connect(this.ac.destination);
+      // Two detuned saws through a lowpass make a puttering kart engine.
+      this.engineOsc = this.ac.createOscillator();
+      this.engineOsc.type = "sawtooth";
+      const osc2 = this.ac.createOscillator();
+      osc2.type = "square";
+      const lp = this.ac.createBiquadFilter();
+      lp.type = "lowpass"; lp.frequency.value = 700;
+      this.engineGain = this.ac.createGain();
+      this.engineGain.gain.value = 0;
+      this.engineOsc.connect(lp); osc2.connect(lp);
+      lp.connect(this.engineGain); this.engineGain.connect(this.master);
+      this.engineOsc.start(); osc2.start();
+      this.engineOsc2 = osc2;
+    } catch (e) { /* audio is a garnish, never a blocker */ }
+  },
+  engine(speedRatio, racing) {
+    if (!this.ac || !this.engineOsc) return;
+    const t = this.ac.currentTime;
+    const f = 55 + speedRatio * 165;
+    this.engineOsc.frequency.setTargetAtTime(f, t, 0.05);
+    if (this.engineOsc2) this.engineOsc2.frequency.setTargetAtTime(f * 0.5 + 3, t, 0.05);
+    this.engineGain.gain.setTargetAtTime(
+      this.muted || !racing ? 0 : 0.035 + speedRatio * 0.05, t, 0.08);
+  },
+  tone(freq, dur, type, vol, slideTo, delay) {
+    if (!this.ac || this.muted) return;
+    const t0 = this.ac.currentTime + (delay || 0);
+    const o = this.ac.createOscillator(), g = this.ac.createGain();
+    o.type = type || "sine";
+    o.frequency.setValueAtTime(freq, t0);
+    if (slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t0 + dur);
+    g.gain.setValueAtTime(vol || 0.15, t0);
+    g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
+    o.connect(g); g.connect(this.master);
+    o.start(t0); o.stop(t0 + dur + 0.02);
+  },
+  noise(dur, vol, freq) {
+    if (!this.ac || this.muted) return;
+    const n = Math.floor(this.ac.sampleRate * dur);
+    const buf = this.ac.createBuffer(1, n, this.ac.sampleRate);
+    const ch = buf.getChannelData(0);
+    for (let i = 0; i < n; i++) ch[i] = (Math.random() * 2 - 1) * (1 - i / n);
+    const src = this.ac.createBufferSource(); src.buffer = buf;
+    const f = this.ac.createBiquadFilter();
+    f.type = "bandpass"; f.frequency.value = freq || 900;
+    const g = this.ac.createGain(); g.gain.value = vol || 0.12;
+    src.connect(f); f.connect(g); g.connect(this.master);
+    src.start();
+  },
+  beep(final) { this.tone(final ? 880 : 440, final ? 0.45 : 0.18, "square", 0.12); },
+  pickup() { this.tone(660, 0.09, "triangle", 0.16); this.tone(990, 0.14, "triangle", 0.16, null, 0.07); },
+  coin() { this.tone(1320, 0.07, "square", 0.07); this.tone(1760, 0.12, "square", 0.06, null, 0.05); },
+  boost() { this.noise(0.5, 0.16, 1400); this.tone(300, 0.5, "sawtooth", 0.08, 900); },
+  crash() { this.noise(0.22, 0.2, 300); this.tone(120, 0.25, "sine", 0.2, 50); },
+  spin() { this.tone(900, 0.5, "triangle", 0.14, 180); },
+  pigeon() { this.tone(1200, 0.1, "sine", 0.12, 700); this.tone(1200, 0.1, "sine", 0.12, 700, 0.14); },
+  fanfare() {
+    const notes = [523, 659, 784, 1047, 784, 1047];
+    notes.forEach((f, i) => this.tone(f, 0.34, "triangle", 0.18, null, i * 0.16));
+  },
+  lap() { this.tone(784, 0.12, "triangle", 0.15); this.tone(1047, 0.2, "triangle", 0.15, null, 0.1); }
+};
+
+/* ------------------------------ the track ---------------------------- */
+/* The circuit is a ribbon of segments. Each segment knows its curve and
+   its height; the renderer projects a window of them ahead of the kart,
+   which gives hills, bends and a proper sense of speed. */
+const SEG_LEN = 200;          // world units per segment
+const ROAD_W = 2100;          // half-width of the tarmac
+const CAM_H = 1150;           // camera height above the road
+const CAM_DEPTH = 0.84;       // focal depth of the projection
+const DRAW_DIST = 64;         // segments drawn ahead
+const FOG_DENSITY = 5;
+
+const segments = [];
+function lastY() {
+  return segments.length ? segments[segments.length - 1].p2.world.y : 0;
+}
+function addSegment(curve, y) {
+  const n = segments.length;
+  segments.push({
+    index: n,
+    curve: curve,
+    p1: { world: { y: lastY(), z: n * SEG_LEN }, camera: {}, screen: {} },
+    p2: { world: { y: y, z: (n + 1) * SEG_LEN }, camera: {}, screen: {} },
+    sprites: [], cars: [], fog: 0, clip: 0, looped: false
+  });
+}
+function addRoad(enter, hold, leave, curve, y) {
+  const startY = lastY();
+  const endY = startY + (y || 0) * SEG_LEN;
+  const total = enter + hold + leave;
+  for (let n = 0; n < enter; n++)
+    addSegment(curve * (n / enter), lerp(startY, endY, n / total));
+  for (let n = 0; n < hold; n++)
+    addSegment(curve, lerp(startY, endY, (enter + n) / total));
+  for (let n = 0; n < leave; n++)
+    addSegment(curve * (1 - n / leave), lerp(startY, endY, (enter + hold + n) / total));
+}
+function addStraight(n) { addRoad(n, n, n, 0, 0); }
+function addCurve(n, curve, y) { addRoad(n, n, n, curve, y || 0); }
+function addHill(n, y) { addRoad(n, n, n, 0, y); }
+function addSCurves() {
+  addRoad(18, 18, 18, -2, 0);
+  addRoad(18, 18, 18, 3, 6);
+  addRoad(18, 18, 18, 2, -4);
+  addRoad(18, 18, 18, -3, 0);
+}
+function buildTrack() {
+  segments.length = 0;
+  addStraight(14);            // start / finish straight, grid lives here
+  addCurve(22, 2.4, 8);       // Lantern Bend, climbing
+  addStraight(10);
+  addCurve(26, -3.4, -6);     // Chimney Sweep, downhill left
+  addHill(16, 14);            // Water Tower Rise
+  addCurve(20, 4.2, -10);     // Pigeon Loft Hairpin
+  addStraight(12);
+  addSCurves();               // the Rat Run esses
+  addCurve(24, -2.6, 10);     // Moonrise Corner
+  addHill(14, -16);           // the Plunge
+  addCurve(28, 3.2, 4);       // Neon Alley sweep
+  addStraight(16);            // home straight
+  // Close the loop: ease the height back to the start line's level.
+  const drift = lastY();
+  const fix = 24;
+  for (let n = 0; n < fix; n++) addSegment(0, lerp(drift, 0, (n + 1) / fix));
+}
+buildTrack();
+const TRACK_LEN = segments.length * SEG_LEN;
+const TOTAL_LAPS = 3;
+
+function findSegment(z) {
+  const wrapped = ((z % TRACK_LEN) + TRACK_LEN) % TRACK_LEN;
+  return segments[Math.floor(wrapped / SEG_LEN) % segments.length];
+}
+function segAt(total) { return findSegment(total); }
+
+/* --------------------------- roadside dressing ------------------------ */
+/* Lanterns, banners, chimneys and neon signs hug the rooftop circuit.
+   They are placed once, on segment sprites, and projected like karts. */
+const SIGNS = ["RATHOUSE", "KART RIOT", "CHEESE CO", "MOON GP", "PIGEON POST",
+               "TURBO TEA", "SEWER GP", "RAT RUN", "NIGHT MARKET", "GO GO GO"];
+function dressTrack() {
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    seg.sprites.length = 0;
+    if (i % 6 === 0) {
+      seg.sprites.push({ kind: "lantern", offset: -1.55 });
+      seg.sprites.push({ kind: "lantern", offset: 1.55 });
+    }
+    if (i % 17 === 8) {
+      const side = (i / 17) % 2 ? 1 : -1;
+      seg.sprites.push({ kind: "sign", offset: side * 2.6,
+                         text: SIGNS[Math.floor(i / 17) % SIGNS.length],
+                         hue: [45, 190, 320, 130, 20][Math.floor(i / 17) % 5] });
+    }
+    if (i % 11 === 4) seg.sprites.push({ kind: "chimney", offset: -2.9 - (i % 3) * 0.5 });
+    if (i % 13 === 6) seg.sprites.push({ kind: "tower", offset: 3.1 + (i % 4) * 0.4 });
+    if (i % 9 === 2) seg.sprites.push({ kind: "crate", offset: (i % 2 ? 1 : -1) * 2.05 });
+    if (i % 97 === 40) seg.sprites.push({ kind: "banner", offset: 0 });
+  }
+  // The start gantry straddles segment 2 so the grid sits beneath it.
+  segments[2].sprites.push({ kind: "gantry", offset: 0 });
+}
+dressTrack();
+
+/* ------------------------------- racers ------------------------------- */
+const RACER_DEFS = [
+  { name: "YOU",          driver: "Punkrock",     body: "#ffd166", trim: "#e63946", skill: 1.00, player: true },
+  { name: "VERA VERMIN",  driver: "Vera",         body: "#ef476f", trim: "#ffd166", skill: 0.985 },
+  { name: "CAPT. CRUMB",  driver: "Crumb",        body: "#06d6a0", trim: "#073b4c", skill: 0.972 },
+  { name: "MOCHI",        driver: "Mochi",        body: "#f4f1de", trim: "#e07a5f", skill: 0.965 },
+  { name: "BARON BRIE",   driver: "Brie",         body: "#9b5de5", trim: "#f1fa8c", skill: 0.958 },
+  { name: "SABLE",        driver: "Sable",        body: "#4361ee", trim: "#4cc9f0", skill: 0.950 },
+  { name: "OLD WHISKER",  driver: "Whisker",      body: "#f77f00", trim: "#003049", skill: 0.942 },
+  { name: "PIP",          driver: "Pip",          body: "#80ed99", trim: "#22577a", skill: 0.935 }
+];
+const MAX_SPEED = SEG_LEN * 48;          // world units per second, flat out
+const ACCEL = MAX_SPEED / 4.2;
+const BRAKE = -MAX_SPEED / 1.1;
+const DECEL = -MAX_SPEED / 6;
+const OFFROAD_LIMIT = MAX_SPEED / 3.4;
+const CENTRIFUGAL = 0.31;
+
+function makeRacer(def, gridSlot) {
+  // Grid: two karts per row, player starts 4th so the pack is in shot.
+  const row = Math.floor(gridSlot / 2);
+  const col = gridSlot % 2;
+  return {
+    def: def, name: def.name, player: !!def.player,
+    total: 900 - row * 620,              // distance travelled (can be < 0 on grid)
+    offset: col === 0 ? -0.42 : 0.42,    // lateral, -1..1 is the tarmac
+    speed: 0, steerVis: 0, drift: 0, driftCharge: 0,
+    boostT: 0, spinT: 0, shieldT: 0, magnetT: 0,
+    item: null, itemRollT: 0, coins: 0, finished: false, finishMs: null,
+    lapStartMs: 0, bestLapMs: null, lastLapMs: null,
+    aiLane: rr(-0.6, 0.6), aiLaneT: rr(1, 3), aiItemT: rr(4, 9),
+    wobble: rr(0, TAU), place: gridSlot + 1
+  };
+}
+
+/* -------------------------------- items ------------------------------- */
+const ITEMS = {
+  chili:  { label: "CHILI BOOST",  icon: "🌶", color: "#ff595e" },
+  slick:  { label: "SOAP SLICK",   icon: "🧼", color: "#8ecae6" },
+  bubble: { label: "BUBBLE SHIELD",icon: "🫧", color: "#a2d2ff" },
+  magnet: { label: "COIN MAGNET",  icon: "🧲", color: "#ffca3a" },
+  pigeon: { label: "HOMING PIGEON",icon: "🕊", color: "#e0e1dd" }
+};
+const ITEM_KEYS = Object.keys(ITEMS);
+// Item crates and coins live at fixed spots on the ribbon and respawn.
+const pickups = [];
+function scatterPickups() {
+  pickups.length = 0;
+  for (let i = 26; i < segments.length; i += 21) {
+    [-0.62, 0, 0.62].forEach(function (off) {
+      pickups.push({ kind: "crate", seg: i, offset: off, takenT: 0, spin: rr(0, TAU) });
+    });
+  }
+  for (let i = 14; i < segments.length; i += 24) {
+    const base = Math.sin(i * 0.7) * 0.55;
+    for (let k = 0; k < 4; k++) {
+      pickups.push({ kind: "coin", seg: (i + k) % segments.length,
+                     offset: clamp(base + k * 0.08, -0.85, 0.85),
+                     takenT: 0, spin: rr(0, TAU) });
+    }
+  }
+  // Boost pads on the exits of the big bends reward a brave line.
+  [52, 118, 176, 238, 292].forEach(function (i) {
+    if (i < segments.length)
+      pickups.push({ kind: "pad", seg: i, offset: 0, takenT: 0, spin: 0 });
+  });
+}
+scatterPickups();
+const slicks = [];   // dropped soap: {total, offset, owner, born}
+
+/* ------------------------------ game state ---------------------------- */
+const G = {
+  mode: "title",            // title | countdown | race | finish
+  racers: [], player: null,
+  raceMs: 0, countT: 0, countStep: 4,
+  skyOffset: 0, hillOffset: 0, shake: 0,
+  banner: "", bannerT: 0, bannerSub: "",
+  particles: [], floaters: [],
+  paused: false, startedAt: 0, resultPlace: null,
+  shot: null, auto: false, camTotal: null
+};
+function resetRace() {
+  seed = 20261223;
+  G.camTotal = null;
+  const order = [1, 2, 3, 0, 4, 5, 6, 7];   // player in slot 3 (4th)
+  G.racers = order.map(function (defIdx, slot) {
+    return makeRacer(RACER_DEFS[defIdx], slot);
+  });
+  G.player = G.racers[3];
+  G.raceMs = 0; G.shake = 0; G.particles.length = 0; G.floaters.length = 0;
+  slicks.length = 0;
+  scatterPickups();
+  updatePlaces();
+}
+function updatePlaces() {
+  const sorted = G.racers.slice().sort(function (a, b) {
+    if (a.finished && b.finished) return a.finishMs - b.finishMs;
+    if (a.finished) return -1;
+    if (b.finished) return 1;
+    return b.total - a.total;
+  });
+  sorted.forEach(function (r, i) { r.place = i + 1; });
+  return sorted;
+}
+function lapOf(r) {
+  return clamp(Math.floor(Math.max(0, r.total) / TRACK_LEN) + 1, 1, TOTAL_LAPS);
+}
+function showBanner(text, sub, seconds) {
+  G.banner = text; G.bannerSub = sub || ""; G.bannerT = seconds || 2.2;
+}
+function burst(x, y, color, n, spread) {
+  for (let i = 0; i < n; i++) {
+    G.particles.push({
+      x: x, y: y,
+      vx: rr(-1, 1) * (spread || 260), vy: rr(-1.4, 0.2) * (spread || 260),
+      life: rr(0.35, 0.9), t: 0, color: color, size: rr(2, 6)
+    });
+  }
+}
+function floater(text, color) {
+  G.floaters.push({ text: text, color: color || "#fff", t: 0 });
+}
+
+/* -------------------------------- input ------------------------------- */
+const keys = {};
+window.addEventListener("keydown", function (e) {
+  const k = e.key.toLowerCase();
+  if (["arrowup", "arrowdown", "arrowleft", "arrowright", " "].includes(k)) e.preventDefault();
+  if (e.repeat) return;
+  keys[k] = true;
+  AudioBox.init();
+  if (k === "m") { AudioBox.muted = !AudioBox.muted; floater(AudioBox.muted ? "SOUND OFF" : "SOUND ON", "#ffd166"); }
+  if ((k === "p" || k === "escape") && (G.mode === "race" || G.mode === "countdown")) G.paused = !G.paused;
+  if (k === "enter" || k === " ") pressPrimary();
+  if (k === "e" || k === "x") useItem(G.player);
+  if (k === "r" && G.mode !== "title") startCountdown();
+});
+window.addEventListener("keyup", function (e) { keys[e.key.toLowerCase()] = false; });
+cv.addEventListener("pointerdown", function () { AudioBox.init(); pressPrimary(); });
+function bindTouch(id, key, action) {
+  const el = document.getElementById(id);
+  const on = function (e) {
+    e.preventDefault(); el.classList.add("on"); AudioBox.init();
+    if (key) keys[key] = true;
+    if (action) action();
+  };
+  const off = function (e) {
+    e.preventDefault(); el.classList.remove("on");
+    if (key) keys[key] = false;
+  };
+  el.addEventListener("pointerdown", on);
+  el.addEventListener("pointerup", off);
+  el.addEventListener("pointerleave", off);
+  el.addEventListener("pointercancel", off);
+}
+bindTouch("tLeft", "arrowleft");
+bindTouch("tRight", "arrowright");
+bindTouch("tGas", "arrowup");
+bindTouch("tItem", null, function () { useItem(G.player); });
+
+function pressPrimary() {
+  if (G.mode === "title") startCountdown();
+  else if (G.mode === "finish") startCountdown();
+  else if (G.mode === "race") useItem(G.player);
+}
+function startCountdown() {
+  resetRace();
+  G.mode = "countdown";
+  G.countT = 0; G.countStep = 4; G.paused = false;
+  showBanner("", "", 0);
+}
+
+/* ------------------------------ race logic ---------------------------- */
+function rollItem(r) {
+  // The further back you are, the spicier the crate. Leaders get soap.
+  const back = (r.place - 1) / 7;
+  const pool = ["slick", "bubble", "chili", "magnet", "slick", "chili"];
+  if (back > 0.35) pool.push("pigeon", "chili");
+  if (back > 0.7) pool.push("pigeon", "magnet");
+  return pick(pool);
+}
+function useItem(r) {
+  if (!r || G.mode !== "race" || !r.item || r.itemRollT > 0 || r.spinT > 0) return;
+  const item = r.item;
+  r.item = null;
+  if (item === "chili") {
+    r.boostT = Math.max(r.boostT, 1.9);
+    if (r.player) { AudioBox.boost(); floater("CHILI BOOST!", "#ff595e"); }
+  } else if (item === "bubble") {
+    r.shieldT = 9;
+    if (r.player) { AudioBox.pickup(); floater("BUBBLE SHIELD UP", "#a2d2ff"); }
+  } else if (item === "magnet") {
+    r.magnetT = 8;
+    if (r.player) { AudioBox.pickup(); floater("COIN MAGNET ON", "#ffca3a"); }
+  } else if (item === "slick") {
+    slicks.push({ total: r.total - SEG_LEN * 1.4, offset: r.offset,
+                  owner: r, born: G.raceMs });
+    if (r.player) { AudioBox.spin(); floater("SOAP SLICK DROPPED", "#8ecae6"); }
+  } else if (item === "pigeon") {
+    // The pigeon finds the nearest rival ahead and ruins their afternoon.
+    let target = null, best = Infinity;
+    for (const o of G.racers) {
+      if (o === r || o.finished) continue;
+      const d = o.total - r.total;
+      if (d > 0 && d < best) { best = d; target = o; }
+    }
+    if (target) hitRacer(target, r);
+    if (r.player) { AudioBox.pigeon(); floater("PIGEON AWAY!", "#e0e1dd"); }
+  }
+}
+function hitRacer(r, by) {
+  if (r.shieldT > 0) {
+    r.shieldT = 0;
+    if (r.player) { floater("SHIELD POPPED!", "#a2d2ff"); AudioBox.crash(); }
+    return;
+  }
+  if (r.spinT > 0) return;
+  r.spinT = 1.5;
+  r.speed *= 0.25;
+  if (r.player) {
+    AudioBox.spin(); G.shake = Math.max(G.shake, 9);
+    floater(by ? "PIGEONED!" : "SLIPPED ON SOAP!", "#ff8fa3");
+  }
+}
+function curveAhead(total, dist) {
+  return segAt(total + dist).curve;
+}
+function updatePlayer(dt) {
+  const p = G.player;
+  const seg = segAt(p.total);
+  const speedRatio = p.speed / MAX_SPEED;
+  const dx = dt * 2.15 * Math.min(1, speedRatio * 2.2 + 0.12);
+  const left = keys["arrowleft"] || keys["a"];
+  const right = keys["arrowright"] || keys["d"];
+  const gas = keys["arrowup"] || keys["w"] || G.auto;
+  const brake = keys["arrowdown"] || keys["s"];
+  const driftKey = keys["shift"] || keys[" "];
+
+  // Steering, with a drift that charges a mini-turbo.
+  let steer = 0;
+  if (left) steer -= 1;
+  if (right) steer += 1;
+  if (G.auto) {
+    // Autopilot for playtests: aim at the racing line, ease off for bends.
+    const want = clamp(-curveAhead(p.total, SEG_LEN * 14) * 0.16, -0.62, 0.62);
+    steer = clamp((want - p.offset) * 2.4, -1, 1);
+    if (p.item && p.itemRollT <= 0 && rnd() < dt * 0.25) useItem(p);
+  }
+  p.steerVis = lerp(p.steerVis, steer, Math.min(1, dt * 10));
+  const drifting = driftKey && steer !== 0 && speedRatio > 0.45 && p.spinT <= 0;
+  if (drifting) {
+    p.drift = clamp(p.drift + steer * dt * 3.2, -1, 1);
+    p.driftCharge = Math.min(1.6, p.driftCharge + dt);
+    if (Math.random() < 0.75)
+      burst(W / 2 + rr(-90, 90), H - 118, p.driftCharge > 0.9 ? "#4cc9f0" : "#ffd166", 2, 150);
+  } else {
+    if (p.driftCharge > 0.55 && p.drift !== 0) {
+      p.boostT = Math.max(p.boostT, p.driftCharge > 1.1 ? 1.15 : 0.65);
+      AudioBox.boost();
+      floater(p.driftCharge > 1.1 ? "SUPER MINI-TURBO!" : "MINI-TURBO!", "#4cc9f0");
+    }
+    p.drift = lerp(p.drift, 0, Math.min(1, dt * 7));
+    p.driftCharge = 0;
+  }
+  p.offset += steer * dx * (drifting ? 1.5 : 1);
+  // The bend itself throws the kart wide; that is the game.
+  p.offset -= dx * speedRatio * seg.curve * CENTRIFUGAL * (drifting ? 0.55 : 1);
+
+  // Longitudinal: gas, brake, boost, off-road drag, spin.
+  const coinBonus = 1 + Math.min(p.coins, 20) * 0.0025;
+  const topSpeed = MAX_SPEED * coinBonus * (p.boostT > 0 ? 1.34 : 1);
+  if (p.spinT > 0) {
+    p.speed = Math.max(0, p.speed + BRAKE * 0.55 * dt);
+  } else if (gas) {
+    p.speed += ACCEL * (p.boostT > 0 ? 1.7 : 1) * dt;
+  } else if (brake) {
+    p.speed += BRAKE * dt;
+  } else {
+    p.speed += DECEL * dt;
+  }
+  if (Math.abs(p.offset) > 1 && p.speed > OFFROAD_LIMIT) {
+    p.speed += (OFFROAD_LIMIT - p.speed) * Math.min(1, dt * 2.4);
+    if (Math.random() < 0.5) burst(W / 2 + rr(-120, 120), H - 105, "#b08968", 2, 130);
+  }
+  p.speed = clamp(p.speed, 0, topSpeed);
+  if (p.boostT <= 0 && p.speed > MAX_SPEED)
+    p.speed = Math.max(MAX_SPEED, p.speed - MAX_SPEED * 0.5 * dt);
+  p.offset = clamp(p.offset, -2.05, 2.05);
+  if (Math.abs(p.offset) > 1.92 && speedRatio > 0.4) {
+    G.shake = Math.max(G.shake, 4);
+    if (Math.random() < 0.4) burst(W / 2 + Math.sign(p.offset) * 150, H - 150, "#ffe66d", 2, 200);
+  }
+  advanceRacer(p, dt);
+}
+function updateAI(r, dt) {
+  const seg = segAt(r.total);
+  const bend = Math.abs(curveAhead(r.total, SEG_LEN * 10));
+  // Rubber-banding is gentle and honest: a nudge, never a teleport.
+  const gap = (G.player.total - r.total) / TRACK_LEN;
+  const rubber = clamp(gap * 0.16, -0.035, 0.045);
+  let target = MAX_SPEED * r.def.skill * (1 + rubber);
+  target *= 1 - clamp(bend * 0.045, 0, 0.24);
+  if (r.boostT > 0) target *= 1.3;
+  if (r.spinT > 0) target = MAX_SPEED * 0.08;
+  if (r.finished) target = MAX_SPEED * 0.55;
+  const rate = r.speed < target ? ACCEL * 0.92 : BRAKE * 0.7;
+  r.speed = clamp(r.speed + rate * dt, 0, MAX_SPEED * 1.32);
+  if (r.speed > target && r.boostT <= 0)
+    r.speed = Math.max(target, r.speed - MAX_SPEED * 0.4 * dt);
+
+  // Lane craft: hold a line, swing wide before bends, dodge soap.
+  r.aiLaneT -= dt;
+  if (r.aiLaneT <= 0) { r.aiLane = rr(-0.68, 0.68); r.aiLaneT = rr(1.6, 4.2); }
+  let want = r.aiLane - seg.curve * 0.1;
+  for (const s of slicks) {
+    const d = s.total - r.total;
+    if (d > 0 && d < SEG_LEN * 7 && Math.abs(s.offset - r.offset) < 0.45)
+      want = s.offset + (r.offset >= s.offset ? 0.75 : -0.75);
+  }
+  // Do not rear-end the kart in front; pull out and pass instead.
+  for (const o of G.racers) {
+    if (o === r) continue;
+    const d = o.total - r.total;
+    if (d > 0 && d < SEG_LEN * 3.2 && Math.abs(o.offset - r.offset) < 0.42) {
+      want = o.offset + (r.offset >= o.offset ? 0.8 : -0.8);
+      if (d < SEG_LEN * 1.1) r.speed = Math.min(r.speed, o.speed * 1.02 + 300);
+    }
+  }
+  want = clamp(want, -0.85, 0.85);
+  const steerRate = 1.5 * dt * clamp(r.speed / MAX_SPEED + 0.25, 0, 1);
+  r.offset += clamp(want - r.offset, -steerRate, steerRate);
+  r.steerVis = clamp((want - r.offset) * 2, -1, 1);
+  r.offset = clamp(r.offset, -1.15, 1.15);
+
+  r.aiItemT -= dt;
+  if (r.item && r.itemRollT <= 0 && r.aiItemT <= 0) {
+    useItem(r);
+    r.aiItemT = rr(3, 8);
+  }
+  advanceRacer(r, dt);
+}
+function advanceRacer(r, dt) {
+  const beforeLap = lapOf(r);
+  const prevTotal = r.total;
+  r.total += r.speed * dt;
+  r.boostT = Math.max(0, r.boostT - dt);
+  r.spinT = Math.max(0, r.spinT - dt);
+  r.shieldT = Math.max(0, r.shieldT - dt);
+  r.magnetT = Math.max(0, r.magnetT - dt);
+  r.itemRollT = Math.max(0, r.itemRollT - dt);
+  r.wobble += dt * (2 + r.speed / MAX_SPEED * 7);
+
+  // Pickups are checked on the segment the kart is crossing right now.
+  const segIdx = findSegment(r.total).index;
+  for (const pk of pickups) {
+    if (pk.takenT > 0) continue;
+    const rawDist = Math.abs(pk.seg - segIdx);
+    const segDist = Math.min(rawDist, segments.length - rawDist);
+    const reach = pk.kind === "coin" ? (r.magnetT > 0 ? 1.5 : 0.3) : 0.42;
+    if (segDist <= 1 && Math.abs(pk.offset - r.offset) < reach) {
+      if (pk.kind === "crate") {
+        if (!r.item) {
+          r.item = rollItem(r);
+          r.itemRollT = 0.85;
+          pk.takenT = 7;
+          if (r.player) { AudioBox.pickup(); floater("GOT: " + ITEMS[r.item].label, ITEMS[r.item].color); }
+        }
+      } else if (pk.kind === "coin") {
+        pk.takenT = 11;
+        r.coins = Math.min(30, r.coins + 1);
+        if (r.player) {
+          AudioBox.coin();
+          if (r.coins % 10 === 0) floater(r.coins + " COINS! TOP SPEED UP", "#ffca3a");
+        }
+      } else if (pk.kind === "pad") {
+        if (r.boostT < 0.5) {
+          r.boostT = 1.05;
+          if (r.player) { AudioBox.boost(); floater("BOOST PAD!", "#06d6a0"); }
+        }
+      }
+    }
+  }
+  // Soap is unforgiving, including your own after a few seconds.
+  for (const s of slicks) {
+    if (Math.abs(s.total - r.total) < SEG_LEN * 0.55 &&
+        Math.abs(s.offset - r.offset) < 0.34 &&
+        (s.owner !== r || G.raceMs - s.born > 3500)) {
+      hitRacer(r, null);
+      s.total = -1e9;
+    }
+  }
+  // Kart-to-kart contact: a shove, a spark, a little lost speed.
+  for (const o of G.racers) {
+    if (o === r) continue;
+    const d = o.total - r.total;
+    if (Math.abs(d) < SEG_LEN * 1.15 && Math.abs(o.offset - r.offset) < 0.4) {
+      const push = (r.offset >= o.offset ? 1 : -1) * dt * 1.5;
+      r.offset = clamp(r.offset + push, -2.05, 2.05);
+      if (r.speed > o.speed) r.speed = lerp(r.speed, o.speed, Math.min(1, dt * 3));
+      if (r.player && Math.random() < 0.3) {
+        AudioBox.crash(); G.shake = Math.max(G.shake, 5);
+        burst(W / 2 + rr(-110, 110), H - 140, "#ffe66d", 3, 220);
+      }
+    }
+  }
+  // Lap bookkeeping and the finish.
+  const afterLap = lapOf(r);
+  if (afterLap > beforeLap && prevTotal > 0) {
+    const lapMs = G.raceMs - r.lapStartMs;
+    r.lastLapMs = lapMs;
+    if (!r.bestLapMs || lapMs < r.bestLapMs) r.bestLapMs = lapMs;
+    r.lapStartMs = G.raceMs;
+    if (r.player && !r.finished) {
+      AudioBox.lap();
+      showBanner(afterLap >= TOTAL_LAPS ? "FINAL LAP!" : "LAP " + afterLap,
+                 "last lap " + fmtTime(lapMs), 1.9);
+    }
+  }
+  if (!r.finished && r.total >= TOTAL_LAPS * TRACK_LEN) {
+    r.finished = true;
+    r.finishMs = G.raceMs;
+    if (r.player) finishRace();
+  }
+}
+function finishRace() {
+  updatePlaces();
+  G.resultPlace = G.player.place;
+  G.mode = "finish";
+  AudioBox.fanfare();
+  AudioBox.engine(0, false);
+  for (let i = 0; i < 5; i++)
+    burst(rr(180, W - 180), rr(90, 300),
+          pick(["#ffd166", "#ef476f", "#06d6a0", "#4cc9f0", "#f77f00"]), 46, 340);
+}
+function updateRace(dt) {
+  G.raceMs += dt * 1000;
+  for (const pk of pickups) pk.takenT = Math.max(0, pk.takenT - dt);
+  for (let i = slicks.length - 1; i >= 0; i--)
+    if (G.raceMs - slicks[i].born > 26000) slicks.splice(i, 1);
+  updatePlayer(dt);
+  for (const r of G.racers) if (!r.player) updateAI(r, dt);
+  updatePlaces();
+  const p = G.player;
+  const seg = segAt(p.total);
+  G.skyOffset += seg.curve * (p.speed / MAX_SPEED) * dt * 9;
+  G.hillOffset += seg.curve * (p.speed / MAX_SPEED) * dt * 22;
+  AudioBox.engine(clamp(p.speed / MAX_SPEED, 0, 1.3), G.mode === "race");
+}
+
+/* ------------------------------ rendering ----------------------------- */
+function project(p, cameraX, cameraY, cameraZ, worldZ) {
+  p.camera.x = (p.world.x || 0) - cameraX;
+  p.camera.y = p.world.y - cameraY;
+  p.camera.z = (worldZ == null ? p.world.z : worldZ) - cameraZ;
+  p.screen.scale = CAM_DEPTH / Math.max(1, p.camera.z);
+  p.screen.x = Math.round(W / 2 + p.screen.scale * p.camera.x * W / 2);
+  p.screen.y = Math.round(H / 2 - p.screen.scale * p.camera.y * H / 2);
+  p.screen.w = Math.round(p.screen.scale * ROAD_W * W / 2);
+}
+function poly(x1, y1, x2, y2, x3, y3, x4, y4, color) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.lineTo(x3, y3); ctx.lineTo(x4, y4);
+  ctx.closePath(); ctx.fill();
+}
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+const stars = [];
+for (let i = 0; i < 150; i++)
+  stars.push({ x: rnd() * W, y: rnd() * 330, r: rr(0.7, 2.3), tw: rr(0, TAU) });
+const skyline = [];
+for (let x = -80; x < W + 160;) {
+  const bw = rr(46, 110);
+  skyline.push({ x: x, w: bw, h: rr(60, 210), win: Math.floor(rr(4, 15)) });
+  x += bw + rr(2, 14);
+}
+function drawSky(now) {
+  const grad = ctx.createLinearGradient(0, 0, 0, H * 0.62);
+  grad.addColorStop(0, "#160a38");
+  grad.addColorStop(0.45, "#33205f");
+  grad.addColorStop(0.78, "#7b2d5e");
+  grad.addColorStop(1, "#e76f51");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H * 0.62);
+  ctx.fillStyle = "#241245";
+  ctx.fillRect(0, H * 0.62, W, H * 0.38);
+  // Stars, twinkling gently.
+  for (const s of stars) {
+    const a = 0.35 + 0.65 * Math.abs(Math.sin(now / 900 + s.tw));
+    ctx.fillStyle = "rgba(255,244,214," + (a * 0.9).toFixed(3) + ")";
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, TAU); ctx.fill();
+  }
+  // A fat harvest moon with a sleepy crater face.
+  const mx = W - 218 - (G.skyOffset * 0.35 % 60), my = 118;
+  const halo = ctx.createRadialGradient(mx, my, 30, mx, my, 150);
+  halo.addColorStop(0, "rgba(255,224,150,.55)");
+  halo.addColorStop(1, "rgba(255,224,150,0)");
+  ctx.fillStyle = halo;
+  ctx.fillRect(mx - 160, my - 160, 320, 320);
+  ctx.fillStyle = "#ffe8b0";
+  ctx.beginPath(); ctx.arc(mx, my, 56, 0, TAU); ctx.fill();
+  ctx.fillStyle = "rgba(214,178,106,.55)";
+  [[-18, -12, 11], [16, 8, 8], [-4, 24, 6], [24, -22, 5]].forEach(function (c) {
+    ctx.beginPath(); ctx.arc(mx + c[0], my + c[1], c[2], 0, TAU); ctx.fill();
+  });
+  // Two parallax layers of rooftops with lit windows.
+  drawSkylineLayer(G.skyOffset * 0.6, 392, "#241245", 0.55, now);
+  drawSkylineLayer(G.hillOffset, 428, "#170b33", 1, now);
+}
+function drawSkylineLayer(offset, baseY, color, scale, now) {
+  const span = W + 320;
+  for (const b of skyline) {
+    let x = (b.x - offset) % span;
+    if (x < -180) x += span;
+    x -= 90;
+    const bh = b.h * scale;
+    ctx.fillStyle = color;
+    ctx.fillRect(x, baseY - bh, b.w, bh + 90);
+    ctx.fillRect(x + b.w * 0.32, baseY - bh - 12 * scale, b.w * 0.36, 12 * scale);
+    ctx.fillStyle = "rgba(255,209,102,.85)";
+    for (let i = 0; i < b.win; i++) {
+      const wx = x + 7 + ((i * 37) % Math.max(10, b.w - 16));
+      const wy = baseY - bh + 12 + ((i * 53) % Math.max(14, bh - 24));
+      if (((i * 7 + Math.floor(now / 4000)) % 5) !== 0)
+        ctx.fillRect(wx, wy, 5, 7);
+    }
+  }
+}
+function segmentColors(i) {
+  const dark = Math.floor(i / 3) % 2 === 0;
+  return {
+    road: dark ? "#3d3a52" : "#454261",
+    roof: dark ? "#2a1b4d" : "#311f57",
+    rumble: dark ? "#e63946" : "#f4f1de",
+    lane: dark ? "rgba(255,240,200,.0)" : "rgba(255,240,200,.75)"
+  };
+}
+function renderRoad(now) {
+  const p = G.player;
+  // Render in wrapped track coordinates; race logic uses total distance.
+  const camTotal = G.camTotal == null ? p.total : G.camTotal;
+  const pos = ((camTotal % TRACK_LEN) + TRACK_LEN) % TRACK_LEN;
+  const baseSeg = findSegment(pos);
+  const basePct = (pos % SEG_LEN) / SEG_LEN;
+  const playerSeg = findSegment(pos + CAM_H * CAM_DEPTH);
+  const playerPct = ((pos + CAM_H * CAM_DEPTH) % SEG_LEN) / SEG_LEN;
+  const playerY = lerp(playerSeg.p1.world.y, playerSeg.p2.world.y, playerPct);
+  let x = 0, dx = -(baseSeg.curve * basePct);
+  // The camera sits a little behind the kart, looking over its spoiler.
+  const camZ = pos - CAM_H * CAM_DEPTH;
+  // First pass: project every segment in the draw window.
+  for (let n = 0; n < DRAW_DIST; n++) {
+    const seg = segments[(baseSeg.index + n) % segments.length];
+    seg.looped = seg.index < baseSeg.index;
+    seg.fog = Math.pow(n / DRAW_DIST, 2) * FOG_DENSITY / 5;
+    const zOff = seg.looped ? TRACK_LEN : 0;
+    project(seg.p1, p.offset * ROAD_W - x, playerY + CAM_H, camZ,
+            seg.p1.world.z + zOff);
+    project(seg.p2, p.offset * ROAD_W - x - dx, playerY + CAM_H, camZ,
+            seg.p2.world.z + zOff);
+    x += dx;
+    dx += seg.curve;
+  }
+  // Second pass, far to near: nearer tarmac paints over whatever is
+  // behind a crest, and the full-width apron does the occluding.
+  for (let n = DRAW_DIST - 1; n >= 0; n--) {
+    const seg = segments[(baseSeg.index + n) % segments.length];
+    const c = segmentColors(seg.index);
+    const x1 = seg.p1.screen.x, y1 = seg.p1.screen.y, w1 = seg.p1.screen.w;
+    const x2 = seg.p2.screen.x, y2 = seg.p2.screen.y, w2 = seg.p2.screen.w;
+    if (y2 >= y1 || y1 < 0) continue;
+    // Rooftop apron, kerbs, tarmac, lane dashes.
+    ctx.fillStyle = c.roof;
+    ctx.fillRect(0, y2, W, Math.max(0, y1 - y2));
+    const r1 = w1 * 0.16, r2 = w2 * 0.16;
+    poly(x1 - w1 - r1, y1, x1 - w1, y1, x2 - w2, y2, x2 - w2 - r2, y2, c.rumble);
+    poly(x1 + w1 + r1, y1, x1 + w1, y1, x2 + w2, y2, x2 + w2 + r2, y2, c.rumble);
+    poly(x1 - w1, y1, x1 + w1, y1, x2 + w2, y2, x2 - w2, y2, c.road);
+    if (c.lane !== "rgba(255,240,200,.0)") {
+      const l1 = w1 * 0.018, l2 = w2 * 0.018;
+      [-0.34, 0.34].forEach(function (laneOff) {
+        poly(x1 + w1 * laneOff - l1, y1, x1 + w1 * laneOff + l1, y1,
+             x2 + w2 * laneOff + l2, y2, x2 + w2 * laneOff - l2, y2, c.lane);
+      });
+    }
+    // Chequered start line.
+    if (seg.index === 2) {
+      for (let s = 0; s < 10; s++) {
+        const a = -1 + s * 0.2, b = a + 0.2;
+        poly(x1 + w1 * a, y1, x1 + w1 * b, y1, x2 + w2 * b, y2, x2 + w2 * a, y2,
+             s % 2 ? "#14101f" : "#f8f4e8");
+      }
+    }
+    drawPickupsOnSegment(seg, now);
+    drawSlicksOnSegment(seg);
+    for (const spr of seg.sprites) drawRoadside(seg, spr, now);
+    if (seg.fog > 0.02) {
+      ctx.fillStyle = "rgba(74,44,110," + (seg.fog * 0.55).toFixed(3) + ")";
+      ctx.fillRect(0, y2, W, Math.max(0, y1 - y2));
+    }
+  }
+  // Rival karts, far to near.
+  const rivals = G.racers.filter(function (r) {
+      return !r.player || G.camTotal != null;
+    })
+    .map(function (r) { return { r: r, rel: r.total - camTotal }; })
+    .filter(function (o) { return o.rel > -SEG_LEN * 2 && o.rel < DRAW_DIST * SEG_LEN; })
+    .sort(function (a, b) { return b.rel - a.rel; });
+  for (const o of rivals) drawRivalKart(o.r, o.rel, now);
+}
+function screenPosFor(totalAhead, offset) {
+  // Project an arbitrary point ahead of the player onto the screen.
+  const p = G.player;
+  const seg = segAt(p.total + totalAhead);
+  const t = clamp(totalAhead / (DRAW_DIST * SEG_LEN), 0, 1);
+  const scale = CAM_DEPTH / Math.max(60, totalAhead + CAM_H * CAM_DEPTH);
+  // Curve the world away: integrate the bend between us and the point.
+  let bend = 0, acc = 0;
+  const steps = Math.max(1, Math.floor(totalAhead / SEG_LEN));
+  for (let i = 0; i < steps; i++) {
+    acc += segAt(p.total + i * SEG_LEN).curve;
+    bend += acc;
+  }
+  const worldX = (offset - p.offset) * ROAD_W - bend * SEG_LEN * 0.62;
+  const groundY = lerp(seg.p1.world.y, seg.p2.world.y, 0.5);
+  const camY = segAt(p.total).p1.world.y + CAM_H;
+  return {
+    x: W / 2 + scale * worldX * W / 2,
+    y: H / 2 - scale * (groundY - camY) * H / 2,
+    scale: scale, t: t
+  };
+}
+
+function segScreenPoint(seg, offset, pct) {
+  const t = pct == null ? 0.5 : pct;
+  const x = lerp(seg.p1.screen.x, seg.p2.screen.x, t);
+  const y = lerp(seg.p1.screen.y, seg.p2.screen.y, t);
+  const w = lerp(seg.p1.screen.w, seg.p2.screen.w, t);
+  const scale = lerp(seg.p1.screen.scale, seg.p2.screen.scale, t);
+  return { x: x + offset * w, y: y, w: w, scale: scale };
+}
+function drawPickupsOnSegment(seg, now) {
+  for (const pk of pickups) {
+    if (pk.seg !== seg.index || pk.takenT > 0) continue;
+    const pt = segScreenPoint(seg, pk.offset, 0.5);
+    if (pt.y < 0 || pt.y > H + 80) continue;
+    const s = pt.scale;
+    if (pk.kind === "crate") {
+      const size = clamp(s * 52000, 2, 130);
+      const bob = Math.sin(now / 280 + pk.spin) * size * 0.09;
+      const x = pt.x, y = pt.y - size * 0.62 + bob;
+      // Glowing mystery crate with a fat question mark.
+      ctx.save();
+      ctx.shadowColor = "rgba(255,190,60,.95)";
+      ctx.shadowBlur = size * 0.45;
+      const g = ctx.createLinearGradient(x, y - size / 2, x, y + size / 2);
+      g.addColorStop(0, "#ffe29a"); g.addColorStop(0.5, "#ffb703"); g.addColorStop(1, "#fb8500");
+      ctx.fillStyle = g;
+      roundRect(x - size / 2, y - size / 2, size, size, size * 0.16);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = "rgba(120,53,0,.85)";
+      ctx.lineWidth = Math.max(1, size * 0.055);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(x - size / 2, y); ctx.lineTo(x + size / 2, y);
+      ctx.moveTo(x, y - size / 2); ctx.lineTo(x, y + size / 2);
+      ctx.stroke();
+      ctx.fillStyle = "#7c2d12";
+      ctx.font = "900 " + Math.round(size * 0.72) + "px Trebuchet MS, sans-serif";
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText("?", x, y + size * 0.03);
+      ctx.restore();
+    } else if (pk.kind === "coin") {
+      const r = clamp(s * 24000, 1.5, 44);
+      const squash = Math.abs(Math.cos(now / 240 + pk.spin));
+      const y = pt.y - r * 1.15 + Math.sin(now / 300 + pk.spin) * r * 0.16;
+      ctx.save();
+      ctx.shadowColor = "rgba(255,202,58,.9)";
+      ctx.shadowBlur = r * 0.8;
+      ctx.fillStyle = "#ffca3a";
+      ctx.beginPath();
+      ctx.ellipse(pt.x, y, Math.max(1.2, r * squash), r, 0, 0, TAU);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = "#b97e10";
+      ctx.lineWidth = Math.max(1, r * 0.14);
+      ctx.stroke();
+      ctx.fillStyle = "#8a5a00";
+      ctx.font = "900 " + Math.round(r * 1.05) + "px Trebuchet MS, sans-serif";
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      if (squash > 0.45) ctx.fillText("¢", pt.x, y + 1);
+      ctx.restore();
+    } else if (pk.kind === "pad") {
+      const w = pt.w * 0.52;
+      const hgt = clamp(s * 26000, 2, 60);
+      const pulse = 0.65 + 0.35 * Math.sin(now / 130);
+      ctx.save();
+      ctx.globalAlpha = pulse;
+      ctx.fillStyle = "#06d6a0";
+      poly(pt.x - w, pt.y, pt.x + w, pt.y,
+           pt.x + w * 0.82, pt.y - hgt, pt.x - w * 0.82, pt.y - hgt, "#06d6a0");
+      ctx.fillStyle = "#d8fff3";
+      for (let i = -1; i <= 1; i++) {
+        const cx = pt.x + i * w * 0.48;
+        poly(cx - w * 0.16, pt.y - hgt * 0.18, cx, pt.y - hgt * 0.82,
+             cx + w * 0.16, pt.y - hgt * 0.18, cx, pt.y - hgt * 0.38, "#d8fff3");
+      }
+      ctx.restore();
+    }
+  }
+}
+function drawSlicksOnSegment(seg) {
+  for (const s of slicks) {
+    if (findSegment(s.total).index !== seg.index) continue;
+    const pt = segScreenPoint(seg, s.offset, 0.5);
+    const w = pt.w * 0.3, h = clamp(pt.scale * 15000, 1, 34);
+    ctx.save();
+    ctx.globalAlpha = 0.88;
+    ctx.fillStyle = "#bde0fe";
+    ctx.beginPath(); ctx.ellipse(pt.x, pt.y - h * 0.3, w, h, 0, 0, TAU); ctx.fill();
+    ctx.fillStyle = "rgba(255,255,255,.85)";
+    ctx.beginPath();
+    ctx.ellipse(pt.x - w * 0.35, pt.y - h * 0.55, w * 0.22, h * 0.32, -0.4, 0, TAU);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+function drawRoadside(seg, spr, now) {
+  const pt = segScreenPoint(seg, spr.offset, 0.5);
+  const s = pt.scale;
+  if (pt.y < -200 || pt.y > H + 160) return;
+  if (spr.kind === "lantern") {
+    const hgt = clamp(s * 150000, 3, 340);
+    const dir = spr.offset < 0 ? 1 : -1;
+    ctx.strokeStyle = "#241245";
+    ctx.lineWidth = Math.max(1, hgt * 0.035);
+    ctx.beginPath();
+    ctx.moveTo(pt.x, pt.y);
+    ctx.lineTo(pt.x, pt.y - hgt);
+    ctx.lineTo(pt.x + dir * hgt * 0.22, pt.y - hgt * 0.96);
+    ctx.stroke();
+    const lx = pt.x + dir * hgt * 0.22, ly = pt.y - hgt * 0.88;
+    const flick = 0.82 + 0.18 * Math.sin(now / 90 + seg.index * 2.7);
+    const glow = ctx.createRadialGradient(lx, ly, 1, lx, ly, hgt * 0.34);
+    glow.addColorStop(0, "rgba(255,190,90," + (0.75 * flick).toFixed(3) + ")");
+    glow.addColorStop(1, "rgba(255,190,90,0)");
+    ctx.fillStyle = glow;
+    ctx.fillRect(lx - hgt * 0.36, ly - hgt * 0.36, hgt * 0.72, hgt * 0.72);
+    ctx.fillStyle = "#ffb703";
+    roundRect(lx - hgt * 0.055, ly - hgt * 0.075, hgt * 0.11, hgt * 0.15, hgt * 0.04);
+    ctx.fill();
+    ctx.fillStyle = "#e63946";
+    ctx.fillRect(lx - hgt * 0.07, ly - hgt * 0.105, hgt * 0.14, hgt * 0.035);
+  } else if (spr.kind === "sign") {
+    const w = clamp(s * 190000, 4, 430);
+    const h = w * 0.34;
+    const x = pt.x - w / 2, y = pt.y - h * 2.05;
+    ctx.fillStyle = "#1d0f3d";
+    ctx.fillRect(pt.x - w * 0.03, pt.y - h * 1.7, w * 0.06, h * 1.7);
+    ctx.save();
+    ctx.shadowColor = "hsl(" + spr.hue + ",95%,65%)";
+    ctx.shadowBlur = w * 0.09;
+    ctx.fillStyle = "rgba(16,8,38,.94)";
+    roundRect(x, y, w, h, h * 0.18); ctx.fill();
+    ctx.strokeStyle = "hsl(" + spr.hue + ",95%,68%)";
+    ctx.lineWidth = Math.max(1, w * 0.014);
+    ctx.stroke();
+    ctx.fillStyle = "hsl(" + spr.hue + ",100%,78%)";
+    ctx.font = "900 " + Math.round(h * 0.52) + "px Trebuchet MS, sans-serif";
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText(spr.text, pt.x, y + h * 0.54);
+    ctx.restore();
+  } else if (spr.kind === "chimney" || spr.kind === "tower") {
+    const w = clamp(s * 120000, 3, 280);
+    const h = w * (spr.kind === "tower" ? 2.1 : 1.25);
+    ctx.fillStyle = "#1d0f3d";
+    ctx.fillRect(pt.x - w / 2, pt.y - h, w, h);
+    ctx.fillStyle = "#2c1854";
+    ctx.fillRect(pt.x - w / 2, pt.y - h, w, h * 0.09);
+    ctx.fillStyle = "rgba(255,209,102,.9)";
+    for (let i = 0; i < 6; i++) {
+      const wx = pt.x - w * 0.36 + (i % 3) * w * 0.3;
+      const wy = pt.y - h * 0.82 + Math.floor(i / 3) * h * 0.34;
+      ctx.fillRect(wx, wy, w * 0.13, h * 0.13);
+    }
+    if (spr.kind === "tower") {
+      ctx.fillStyle = "#3a2070";
+      ctx.beginPath();
+      ctx.moveTo(pt.x - w * 0.62, pt.y - h);
+      ctx.lineTo(pt.x, pt.y - h * 1.34);
+      ctx.lineTo(pt.x + w * 0.62, pt.y - h);
+      ctx.closePath(); ctx.fill();
+    } else {
+      // A lazy curl of chimney smoke.
+      ctx.fillStyle = "rgba(220,215,240,.35)";
+      for (let i = 0; i < 3; i++) {
+        const drift = Math.sin(now / 700 + i * 1.7 + seg.index) * w * 0.14;
+        ctx.beginPath();
+        ctx.arc(pt.x + drift + i * w * 0.12, pt.y - h - i * w * 0.3,
+                w * (0.16 + i * 0.09), 0, TAU);
+        ctx.fill();
+      }
+    }
+  } else if (spr.kind === "crate") {
+    const size = clamp(s * 62000, 2, 150);
+    ctx.fillStyle = "#6d4c41";
+    ctx.fillRect(pt.x - size / 2, pt.y - size, size, size);
+    ctx.strokeStyle = "#4e342e";
+    ctx.lineWidth = Math.max(1, size * 0.06);
+    ctx.strokeRect(pt.x - size / 2, pt.y - size, size, size);
+    ctx.beginPath();
+    ctx.moveTo(pt.x - size / 2, pt.y - size); ctx.lineTo(pt.x + size / 2, pt.y);
+    ctx.moveTo(pt.x + size / 2, pt.y - size); ctx.lineTo(pt.x - size / 2, pt.y);
+    ctx.stroke();
+  } else if (spr.kind === "banner" || spr.kind === "gantry") {
+    const w = pt.w * 2.5;
+    const topY = pt.y - clamp(s * 210000, 6, 470);
+    const postW = Math.max(2, w * 0.022);
+    ctx.fillStyle = "#241245";
+    ctx.fillRect(pt.x - w / 2, topY, postW, pt.y - topY);
+    ctx.fillRect(pt.x + w / 2 - postW, topY, postW, pt.y - topY);
+    const bh = clamp(s * 52000, 3, 118);
+    const isGantry = spr.kind === "gantry";
+    ctx.fillStyle = isGantry ? "#14101f" : "#5a189a";
+    ctx.fillRect(pt.x - w / 2, topY, w, bh);
+    if (isGantry) {
+      const cell = w / 16;
+      for (let i = 0; i < 16; i++)
+        for (let j = 0; j < 2; j++) {
+          ctx.fillStyle = (i + j) % 2 ? "#f8f4e8" : "#14101f";
+          ctx.fillRect(pt.x - w / 2 + i * cell, topY + j * bh * 0.32, cell, bh * 0.32);
+        }
+      ctx.fillStyle = "#ffd166";
+      ctx.font = "900 " + Math.round(bh * 0.34) + "px Trebuchet MS, sans-serif";
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText("RATHOUSE KART RIOT", pt.x, topY + bh * 0.82);
+    } else {
+      ctx.fillStyle = "#ffe8b0";
+      ctx.font = "900 " + Math.round(bh * 0.55) + "px Trebuchet MS, sans-serif";
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText("★ ROOFTOP GRAND PRIX ★", pt.x, topY + bh * 0.54);
+    }
+  }
+}
+
+/* ------------------------------ kart art ------------------------------ */
+/* Every kart is drawn from behind: fat rear tyres, a spoiler, twin
+   exhausts and a rat driver whose ears flap with speed. */
+function drawKart(x, y, size, racer, now, isPlayerKart) {
+  const def = racer.def;
+  const w = size, h = size * 0.78;
+  const bounce = Math.sin(racer.wobble * 2.2) * h * 0.012 *
+                 clamp(racer.speed / MAX_SPEED, 0, 1);
+  const spin = racer.spinT > 0 ? Math.sin((1.5 - racer.spinT) * 12) * 0.9 : 0;
+  const tilt = clamp(racer.steerVis * 0.14 + racer.drift * 0.22 + spin, -1, 1);
+  ctx.save();
+  ctx.translate(x, y + bounce);
+  // Ground shadow first, unrotated.
+  ctx.fillStyle = "rgba(8,4,24,.45)";
+  ctx.beginPath();
+  ctx.ellipse(0, h * 0.03, w * 0.56, h * 0.13, 0, 0, TAU);
+  ctx.fill();
+  ctx.rotate(tilt * 0.32);
+  ctx.scale(1 - Math.abs(spin) * 0.25, 1);
+
+  // Boost flames lick out of both exhausts.
+  if (racer.boostT > 0) {
+    for (const side of [-1, 1]) {
+      const fl = h * (0.34 + 0.16 * Math.sin(now / 34 + side * 2));
+      const g = ctx.createLinearGradient(0, 0, 0, fl);
+      g.addColorStop(0, "#fff3b0");
+      g.addColorStop(0.45, "#ff8500");
+      g.addColorStop(1, "rgba(230,57,70,0)");
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.moveTo(side * w * 0.2 - w * 0.055, -h * 0.1);
+      ctx.lineTo(side * w * 0.2, fl);
+      ctx.lineTo(side * w * 0.2 + w * 0.055, -h * 0.1);
+      ctx.closePath(); ctx.fill();
+    }
+  }
+  // Rear tyres with tread blocks and shiny hubs.
+  for (const side of [-1, 1]) {
+    const tx = side * w * 0.42, ty = -h * 0.2, tw = w * 0.21, th = h * 0.42;
+    ctx.fillStyle = "#17141f";
+    roundRect(tx - tw / 2, ty - th / 2, tw, th, tw * 0.32); ctx.fill();
+    ctx.fillStyle = "#2b2738";
+    for (let i = 0; i < 4; i++)
+      ctx.fillRect(tx - tw / 2, ty - th / 2 + i * th * 0.26, tw, th * 0.1);
+    ctx.fillStyle = def.trim;
+    ctx.beginPath(); ctx.arc(tx, ty, tw * 0.3, 0, TAU); ctx.fill();
+    ctx.fillStyle = "#f8f4e8";
+    ctx.beginPath(); ctx.arc(tx, ty, tw * 0.14, 0, TAU); ctx.fill();
+  }
+  // Chassis and bodywork.
+  const bodyGrad = ctx.createLinearGradient(0, -h * 0.72, 0, -h * 0.05);
+  bodyGrad.addColorStop(0, def.body);
+  bodyGrad.addColorStop(1, shade(def.body, -38));
+  ctx.fillStyle = bodyGrad;
+  roundRect(-w * 0.4, -h * 0.52, w * 0.8, h * 0.46, w * 0.13); ctx.fill();
+  ctx.strokeStyle = "rgba(10,6,26,.55)";
+  ctx.lineWidth = Math.max(1, w * 0.012);
+  ctx.stroke();
+  // Racing stripe and number roundel.
+  ctx.fillStyle = def.trim;
+  ctx.fillRect(-w * 0.07, -h * 0.52, w * 0.14, h * 0.46);
+  ctx.fillStyle = "#fffdf5";
+  ctx.beginPath(); ctx.arc(0, -h * 0.29, w * 0.115, 0, TAU); ctx.fill();
+  ctx.fillStyle = "#221133";
+  ctx.font = "900 " + Math.round(w * 0.15) + "px Trebuchet MS, sans-serif";
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillText(String(RACER_DEFS.indexOf(def) + 1), 0, -h * 0.285);
+  // Exhaust pipes.
+  ctx.fillStyle = "#9aa3b2";
+  for (const side of [-1, 1]) {
+    roundRect(side * w * 0.2 - w * 0.045, -h * 0.17, w * 0.09, h * 0.13, w * 0.03);
+    ctx.fill();
+    ctx.fillStyle = "#3a3f4a";
+    ctx.beginPath();
+    ctx.ellipse(side * w * 0.2, -h * 0.055, w * 0.032, h * 0.028, 0, 0, TAU);
+    ctx.fill();
+    ctx.fillStyle = "#9aa3b2";
+  }
+  // Spoiler on two struts.
+  ctx.fillStyle = "#221133";
+  ctx.fillRect(-w * 0.3, -h * 0.78, w * 0.05, h * 0.3);
+  ctx.fillRect(w * 0.25, -h * 0.78, w * 0.05, h * 0.3);
+  const spoilGrad = ctx.createLinearGradient(0, -h * 0.92, 0, -h * 0.74);
+  spoilGrad.addColorStop(0, def.trim);
+  spoilGrad.addColorStop(1, shade(def.trim, -30));
+  ctx.fillStyle = spoilGrad;
+  roundRect(-w * 0.47, -h * 0.92, w * 0.94, h * 0.17, w * 0.06); ctx.fill();
+  ctx.fillStyle = "rgba(255,255,255,.9)";
+  ctx.font = "900 " + Math.round(w * 0.085) + "px Trebuchet MS, sans-serif";
+  if (w > 90) ctx.fillText(def.driver.toUpperCase(), 0, -h * 0.83);
+  // Seat, then the rat: ears, helmet stripe, scarf streaming behind.
+  ctx.fillStyle = "#2b2140";
+  roundRect(-w * 0.24, -h * 0.78, w * 0.48, h * 0.34, w * 0.1); ctx.fill();
+  const flap = Math.sin(now / 90 + racer.wobble) * w * 0.02 *
+               clamp(racer.speed / MAX_SPEED, 0.2, 1.3);
+  ctx.fillStyle = def.trim;
+  ctx.beginPath();
+  ctx.moveTo(-w * 0.1, -h * 0.86);
+  ctx.quadraticCurveTo(-w * 0.34, -h * 0.8 + flap, -w * 0.4, -h * 0.62 + flap * 1.6);
+  ctx.quadraticCurveTo(-w * 0.2, -h * 0.66, -w * 0.08, -h * 0.72);
+  ctx.closePath(); ctx.fill();
+  // Ears poking out of the helmet.
+  for (const side of [-1, 1]) {
+    ctx.fillStyle = "#8d7b9e";
+    ctx.beginPath();
+    ctx.ellipse(side * w * 0.17, -h * 1.06 + flap * 0.4, w * 0.085, h * 0.11,
+                side * 0.5, 0, TAU);
+    ctx.fill();
+    ctx.fillStyle = "#f4a7b9";
+    ctx.beginPath();
+    ctx.ellipse(side * w * 0.17, -h * 1.06 + flap * 0.4, w * 0.045, h * 0.06,
+                side * 0.5, 0, TAU);
+    ctx.fill();
+  }
+  // Helmet dome.
+  const helmGrad = ctx.createRadialGradient(-w * 0.07, -h * 1.02, w * 0.04,
+                                            0, -h * 0.9, w * 0.3);
+  helmGrad.addColorStop(0, "#ffffff");
+  helmGrad.addColorStop(0.35, def.body);
+  helmGrad.addColorStop(1, shade(def.body, -45));
+  ctx.fillStyle = helmGrad;
+  ctx.beginPath();
+  ctx.arc(0, -h * 0.88, w * 0.21, Math.PI, 0);
+  ctx.lineTo(w * 0.21, -h * 0.8);
+  ctx.lineTo(-w * 0.21, -h * 0.8);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = def.trim;
+  ctx.fillRect(-w * 0.045, -h * 1.09, w * 0.09, h * 0.27);
+  // Bubble shield: a soap film with a travelling highlight.
+  if (racer.shieldT > 0) {
+    const pulse = 1 + Math.sin(now / 180) * 0.03;
+    ctx.strokeStyle = "rgba(162,210,255,.9)";
+    ctx.lineWidth = Math.max(1.5, w * 0.014);
+    ctx.fillStyle = "rgba(162,210,255,.14)";
+    ctx.beginPath();
+    ctx.ellipse(0, -h * 0.52, w * 0.62 * pulse, h * 0.72 * pulse, 0, 0, TAU);
+    ctx.fill(); ctx.stroke();
+    ctx.strokeStyle = "rgba(255,255,255,.75)";
+    ctx.beginPath();
+    ctx.ellipse(-w * 0.2, -h * 0.82, w * 0.2, h * 0.16, -0.6, Math.PI * 0.9, Math.PI * 1.7);
+    ctx.stroke();
+  }
+  ctx.restore();
+  // Name plate for nearby rivals so the pack reads like a race, not traffic.
+  if (!isPlayerKart && size > 120 && G.mode !== "title") {
+    ctx.save();
+    ctx.font = "800 15px Trebuchet MS, sans-serif";
+    const label = racer.place + "  " + racer.name;
+    const tw = ctx.measureText(label).width + 18;
+    ctx.fillStyle = "rgba(16,8,38,.72)";
+    roundRect(x - tw / 2, y - size * 1.32, tw, 24, 12); ctx.fill();
+    ctx.fillStyle = "#fff";
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText(label, x, y - size * 1.32 + 13);
+    ctx.restore();
+  }
+}
+function shade(hex, amt) {
+  const n = parseInt(hex.slice(1), 16);
+  const r = clamp((n >> 16) + amt, 0, 255);
+  const g = clamp(((n >> 8) & 255) + amt, 0, 255);
+  const b = clamp((n & 255) + amt, 0, 255);
+  return "rgb(" + r + "," + g + "," + b + ")";
+}
+function drawRivalKart(racer, rel, now) {
+  const seg = findSegment(racer.total);
+  const pct = (((racer.total % SEG_LEN) + SEG_LEN) % SEG_LEN) / SEG_LEN;
+  const pt = segScreenPoint(seg, racer.offset, pct);
+  if (!isFinite(pt.x) || !isFinite(pt.y) || !isFinite(pt.scale)) return;
+  if (pt.y < -60 || pt.y > H + 120) return;
+  const size = clamp(pt.w * 0.34, 4, 430);
+  drawKart(pt.x, pt.y, size, racer, now, false);
+}
+function drawPlayerKart(now) {
+  const p = G.player;
+  const speedRatio = clamp(p.speed / MAX_SPEED, 0, 1.35);
+  const sway = -p.steerVis * 26 - p.drift * 34;
+  const bobY = Math.sin(now / 70) * 2.2 * speedRatio;
+  const x = W / 2 + sway + (G.shake ? rr(-G.shake, G.shake) : 0);
+  const y = H - 66 + bobY + (G.shake ? rr(-G.shake, G.shake) * 0.6 : 0);
+  // Speed lines when boosting.
+  if (p.boostT > 0) {
+    ctx.save();
+    ctx.strokeStyle = "rgba(255,240,200,.5)";
+    ctx.lineWidth = 3;
+    for (let i = 0; i < 14; i++) {
+      const a = (i / 14) * TAU + now / 300;
+      const r1 = 300 + (i % 3) * 60, r2 = r1 + 90;
+      ctx.beginPath();
+      ctx.moveTo(W / 2 + Math.cos(a) * r1, H / 2 + Math.sin(a) * r1 * 0.62);
+      ctx.lineTo(W / 2 + Math.cos(a) * r2, H / 2 + Math.sin(a) * r2 * 0.62);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+  drawKart(x, y, 262, p, now, true);
+}
+
+/* --------------------------------- HUD -------------------------------- */
+function panel(x, y, w, h, alpha) {
+  ctx.fillStyle = "rgba(18,9,44," + (alpha == null ? 0.72 : alpha) + ")";
+  roundRect(x, y, w, h, 16); ctx.fill();
+  ctx.strokeStyle = "rgba(255,209,102,.45)";
+  ctx.lineWidth = 2; ctx.stroke();
+}
+function text(str, x, y, size, color, align, weight) {
+  ctx.fillStyle = color || "#fff";
+  ctx.font = (weight || 800) + " " + size + "px Trebuchet MS, sans-serif";
+  ctx.textAlign = align || "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText(str, x, y);
+}
+function ordinal(n) {
+  return n + (n === 1 ? "st" : n === 2 ? "nd" : n === 3 ? "rd" : "th");
+}
+// A minimap traced from the track's own curves, normalised into a box.
+const minimapPts = (function () {
+  let x = 0, y = 0, heading = -Math.PI / 2;
+  const pts = [];
+  for (const seg of segments) {
+    heading += seg.curve * 0.04155;   // total bend = one full loop
+    x += Math.cos(heading) * 10;
+    y += Math.sin(heading) * 10;
+    pts.push({ x: x, y: y });
+  }
+  let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
+  for (const p of pts) {
+    minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
+    minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
+  }
+  return pts.map(function (p) {
+    return { x: (p.x - minX) / (maxX - minX), y: (p.y - minY) / (maxY - minY) };
+  });
+})();
+function drawMinimap(x, y, w, h) {
+  panel(x - 10, y - 10, w + 20, h + 20, 0.6);
+  ctx.save();
+  ctx.strokeStyle = "rgba(244,241,222,.9)";
+  ctx.lineWidth = 7;
+  ctx.lineJoin = "round";
+  ctx.beginPath();
+  minimapPts.forEach(function (p, i) {
+    const px = x + p.x * w, py = y + p.y * h;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  });
+  ctx.closePath(); ctx.stroke();
+  ctx.strokeStyle = "#3d3a52";
+  ctx.lineWidth = 3.5;
+  ctx.stroke();
+  for (const r of G.racers) {
+    const idx = findSegment(r.total).index;
+    const p = minimapPts[idx];
+    ctx.fillStyle = r.player ? "#ffd166" : r.def.body;
+    ctx.strokeStyle = "#160a38";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(x + p.x * w, y + p.y * h, r.player ? 7 : 5, 0, TAU);
+    ctx.fill(); ctx.stroke();
+  }
+  ctx.restore();
+}
+function drawItemIcon(key, cx, cy, size) {
+  ctx.save();
+  ctx.translate(cx, cy);
+  const s = size;
+  if (key === "chili") {
+    ctx.fillStyle = "#e63946";
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.3, -s * 0.28);
+    ctx.quadraticCurveTo(s * 0.42, -s * 0.1, s * 0.3, s * 0.42);
+    ctx.quadraticCurveTo(s * 0.05, s * 0.1, -s * 0.34, s * 0.18);
+    ctx.quadraticCurveTo(-s * 0.42, -s * 0.12, -s * 0.3, -s * 0.28);
+    ctx.fill();
+    ctx.strokeStyle = "#2a9d8f";
+    ctx.lineWidth = s * 0.11;
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.3, -s * 0.28);
+    ctx.quadraticCurveTo(-s * 0.18, -s * 0.52, s * 0.08, -s * 0.5);
+    ctx.stroke();
+  } else if (key === "slick") {
+    ctx.fillStyle = "#bde0fe";
+    roundRect(-s * 0.42, -s * 0.24, s * 0.84, s * 0.5, s * 0.2); ctx.fill();
+    ctx.fillStyle = "rgba(255,255,255,.9)";
+    [[-0.2, -0.42, 0.13], [0.12, -0.5, 0.17], [0.34, -0.36, 0.1]].forEach(function (b) {
+      ctx.beginPath(); ctx.arc(b[0] * s, b[1] * s, b[2] * s, 0, TAU); ctx.fill();
+    });
+  } else if (key === "bubble") {
+    ctx.strokeStyle = "#a2d2ff";
+    ctx.lineWidth = s * 0.09;
+    ctx.fillStyle = "rgba(162,210,255,.25)";
+    ctx.beginPath(); ctx.arc(0, 0, s * 0.42, 0, TAU); ctx.fill(); ctx.stroke();
+    ctx.strokeStyle = "rgba(255,255,255,.95)";
+    ctx.beginPath(); ctx.arc(-s * 0.13, -s * 0.13, s * 0.2, Math.PI * 0.8, Math.PI * 1.55); ctx.stroke();
+  } else if (key === "magnet") {
+    ctx.lineWidth = s * 0.26;
+    ctx.strokeStyle = "#e63946";
+    ctx.beginPath(); ctx.arc(0, -s * 0.02, s * 0.3, Math.PI, 0); ctx.stroke();
+    ctx.strokeStyle = "#f4f1de";
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.3, -s * 0.02); ctx.lineTo(-s * 0.3, s * 0.34);
+    ctx.moveTo(s * 0.3, -s * 0.02); ctx.lineTo(s * 0.3, s * 0.34);
+    ctx.stroke();
+  } else if (key === "pigeon") {
+    ctx.fillStyle = "#ced4da";
+    ctx.beginPath(); ctx.ellipse(0, s * 0.08, s * 0.36, s * 0.26, -0.25, 0, TAU); ctx.fill();
+    ctx.beginPath(); ctx.arc(s * 0.3, -s * 0.2, s * 0.17, 0, TAU); ctx.fill();
+    ctx.fillStyle = "#f77f00";
+    ctx.beginPath();
+    ctx.moveTo(s * 0.44, -s * 0.22); ctx.lineTo(s * 0.62, -s * 0.14);
+    ctx.lineTo(s * 0.44, -s * 0.08); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#6c757d";
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.1, -s * 0.05);
+    ctx.quadraticCurveTo(-s * 0.55, -s * 0.5, -s * 0.2, s * 0.16);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#14101f";
+    ctx.beginPath(); ctx.arc(s * 0.34, -s * 0.24, s * 0.035, 0, TAU); ctx.fill();
+  }
+  ctx.restore();
+}
+function drawHUD(now) {
+  const p = G.player;
+  // Position, huge, top-left — the number that matters.
+  panel(22, 20, 196, 108);
+  text(ordinal(p.place), 44, 66, 58, p.place === 1 ? "#ffd166" : "#ffffff");
+  text("of 8", 150, 88, 24, "#cfc4ee");
+  text("LAP " + lapOf(p) + " / " + TOTAL_LAPS, 44, 112, 21, "#8ecae6");
+  // Race clock and laps, top-centre.
+  panel(W / 2 - 150, 20, 300, 76, 0.62);
+  text(fmtTime(G.raceMs), W / 2, 48, 36, "#ffffff", "center");
+  text("BEST LAP  " + fmtTime(p.bestLapMs), W / 2, 80, 17, "#cfc4ee", "center");
+  // Item box, top-right, with the roulette while it rolls.
+  panel(W - 218, 20, 196, 108);
+  if (p.item && p.itemRollT > 0) {
+    const cycling = ITEM_KEYS[Math.floor(now / 90) % ITEM_KEYS.length];
+    drawItemIcon(cycling, W - 120, 62, 62);
+    text("ROLLING…", W - 120, 110, 17, "#cfc4ee", "center");
+  } else if (p.item) {
+    const pulse = 1 + Math.sin(now / 160) * 0.05;
+    drawItemIcon(p.item, W - 120, 60, 66 * pulse);
+    text(ITEMS[p.item].label, W - 120, 108, 16, ITEMS[p.item].color, "center");
+    text("SPACE / E", W - 120, 140, 13, "rgba(255,255,255,.65)", "center");
+  } else {
+    text("?", W - 120, 62, 52, "rgba(255,255,255,.35)", "center");
+    text("GRAB A CRATE", W - 120, 110, 16, "#cfc4ee", "center");
+  }
+  // Coins and shield/magnet timers under the item box.
+  text("¢ " + p.coins, W - 120, 162, 26, "#ffca3a", "center");
+  let statusY = 192;
+  if (p.shieldT > 0) { text("SHIELD " + Math.ceil(p.shieldT) + "s", W - 120, statusY, 16, "#a2d2ff", "center"); statusY += 24; }
+  if (p.magnetT > 0) { text("MAGNET " + Math.ceil(p.magnetT) + "s", W - 120, statusY, 16, "#ffca3a", "center"); statusY += 24; }
+  if (p.boostT > 0) text("BOOST!", W - 120, statusY, 20, "#ff8500", "center");
+
+  // Live tower, left edge.
+  const sorted = updatePlaces();
+  panel(22, 146, 196, 8 * 27 + 16, 0.55);
+  sorted.forEach(function (r, i) {
+    const y = 146 + 22 + i * 27;
+    if (r.player) {
+      ctx.fillStyle = "rgba(255,209,102,.28)";
+      roundRect(30, y - 12, 180, 24, 8); ctx.fill();
+    }
+    ctx.fillStyle = r.def.body;
+    ctx.beginPath(); ctx.arc(48, y, 7, 0, TAU); ctx.fill();
+    text((i + 1) + "  " + r.name, 64, y + 1, 15,
+         r.player ? "#ffd166" : "#efeaff");
+    if (r.finished) text("FIN", 196, y + 1, 13, "#06d6a0", "right");
+  });
+  drawMinimap(48, H - 196, 150, 150);
+  // Speedometer, bottom-right, with a drift-charge arc.
+  const kmh = Math.round(clamp(p.speed / MAX_SPEED, 0, 1.4) * 148);
+  panel(W - 238, H - 138, 216, 116, 0.62);
+  text(String(kmh), W - 176, H - 92, 54, p.boostT > 0 ? "#ff8500" : "#ffffff", "center");
+  text("km/h", W - 176, H - 52, 18, "#cfc4ee", "center");
+  if (p.driftCharge > 0.05) {
+    ctx.strokeStyle = p.driftCharge > 1.1 ? "#4cc9f0" : "#ffd166";
+    ctx.lineWidth = 8;
+    ctx.beginPath();
+    ctx.arc(W - 176, H - 84, 62, Math.PI * 0.75,
+            Math.PI * 0.75 + Math.PI * 1.5 * clamp(p.driftCharge / 1.6, 0, 1));
+    ctx.stroke();
+    text("DRIFT!", W - 176, H - 146, 18, "#4cc9f0", "center");
+  }
+  // Controls reminder, fading once the race is under way.
+  if (G.raceMs < 9000 && G.mode === "race") {
+    ctx.save();
+    ctx.globalAlpha = clamp(1 - G.raceMs / 9000, 0, 1) * 0.95;
+    panel(W / 2 - 330, H - 58, 660, 42, 0.55);
+    text("← → steer    ↑ gas    ↓ brake    SHIFT drift    SPACE item",
+         W / 2, H - 36, 19, "#efeaff", "center");
+    ctx.restore();
+  }
+}
+function drawBannerAndFloaters(dt) {
+  if (G.bannerT > 0) {
+    G.bannerT -= dt;
+    const a = clamp(G.bannerT / 0.5, 0, 1);
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.shadowColor = "rgba(0,0,0,.6)";
+    ctx.shadowBlur = 18;
+    text(G.banner, W / 2, 196, 76, "#ffd166", "center", 900);
+    if (G.bannerSub) text(G.bannerSub, W / 2, 248, 26, "#ffffff", "center");
+    ctx.restore();
+  }
+  for (let i = G.floaters.length - 1; i >= 0; i--) {
+    const f = G.floaters[i];
+    f.t += dt;
+    if (f.t > 1.7) { G.floaters.splice(i, 1); continue; }
+    ctx.save();
+    ctx.globalAlpha = clamp(1.7 - f.t, 0, 1);
+    ctx.shadowColor = "rgba(0,0,0,.65)";
+    ctx.shadowBlur = 10;
+    text(f.text, W / 2, 320 - f.t * 46 - i * 4, 34, f.color, "center", 900);
+    ctx.restore();
+  }
+  for (let i = G.particles.length - 1; i >= 0; i--) {
+    const pt = G.particles[i];
+    pt.t += dt;
+    if (pt.t > pt.life) { G.particles.splice(i, 1); continue; }
+    pt.x += pt.vx * dt;
+    pt.y += pt.vy * dt;
+    pt.vy += 620 * dt;
+    ctx.save();
+    ctx.globalAlpha = 1 - pt.t / pt.life;
+    ctx.fillStyle = pt.color;
+    ctx.fillRect(pt.x, pt.y, pt.size, pt.size * 0.7);
+    ctx.restore();
+  }
+}
+
+/* ------------------------- title / countdown / end -------------------- */
+function drawTitle(now) {
+  drawSky(now);
+  renderRoad(now);   // whole grid idles under the gantry
+  // Title block.
+  ctx.save();
+  const grad = ctx.createLinearGradient(0, 40, 0, 300);
+  grad.addColorStop(0, "rgba(18,9,44,.88)");
+  grad.addColorStop(1, "rgba(18,9,44,.55)");
+  ctx.fillStyle = grad;
+  roundRect(W / 2 - 470, 34, 940, 252, 26); ctx.fill();
+  ctx.strokeStyle = "rgba(255,209,102,.7)";
+  ctx.lineWidth = 3; ctx.stroke();
+  ctx.shadowColor = "rgba(255,133,0,.8)";
+  ctx.shadowBlur = 26;
+  text("RATHOUSE KART RIOT", W / 2, 104, 74, "#ffd166", "center", 900);
+  ctx.shadowBlur = 0;
+  text("★  ROOFTOP GRAND PRIX  ★", W / 2, 158, 30, "#8ecae6", "center", 900);
+  text("8 rats. 3 laps. One moonlit rooftop. Soap, pigeons and chili boosts decide the rest.",
+       W / 2, 200, 21, "#efeaff", "center", 600);
+  text("← → steer   ·   ↑ gas   ·   ↓ brake   ·   SHIFT drift for a mini-turbo   ·   SPACE use item",
+       W / 2, 234, 19, "#cfc4ee", "center", 600);
+  // Pulsing start prompt.
+  const pulse = 0.72 + 0.28 * Math.sin(now / 260);
+  ctx.globalAlpha = pulse;
+  text("PRESS ENTER OR TAP TO RACE", W / 2, 322, 34, "#ffffff", "center", 900);
+  ctx.globalAlpha = 1;
+  // Item legend along the bottom.
+  panel(W / 2 - 430, H - 92, 860, 68, 0.66);
+  ITEM_KEYS.forEach(function (key, i) {
+    const cx = W / 2 - 344 + i * 172;
+    drawItemIcon(key, cx - 52, H - 58, 44);
+    text(ITEMS[key].label.split(" ")[0], cx + 8, H - 66, 16, ITEMS[key].color, "left");
+    text(ITEMS[key].label.split(" ").slice(1).join(" ") || " ", cx + 8, H - 44, 16, "#efeaff", "left");
+  });
+  ctx.restore();
+}
+function drawCountdown(now) {
+  drawSky(now);
+  renderRoad(now);
+  drawPlayerKart(now);
+  drawHUD(now);
+  const step = G.countStep;   // 3, 2, 1, then 0 = GO
+  ctx.save();
+  // Traffic lights on the gantry.
+  panel(W / 2 - 120, 118, 240, 74, 0.8);
+  for (let i = 0; i < 3; i++) {
+    const lit = step === 0 ? true : (3 - step) > i;
+    ctx.fillStyle = step === 0 ? "#06d6a0" : (lit ? "#e63946" : "#3a3355");
+    ctx.shadowColor = ctx.fillStyle;
+    ctx.shadowBlur = lit || step === 0 ? 24 : 0;
+    ctx.beginPath();
+    ctx.arc(W / 2 - 66 + i * 66, 155, 24, 0, TAU);
+    ctx.fill();
+  }
+  ctx.shadowBlur = 0;
+  const label = step > 0 ? String(step) : "GO!";
+  const scaleIn = 1 + Math.max(0, 0.35 - (G.countT % 1)) * 0.9;
+  ctx.translate(W / 2, 300);
+  ctx.scale(scaleIn, scaleIn);
+  ctx.shadowColor = "rgba(0,0,0,.65)";
+  ctx.shadowBlur = 22;
+  text(label, 0, 0, 120, step > 0 ? "#ffffff" : "#06d6a0", "center", 900);
+  ctx.restore();
+  if (step > 0)
+    text("Hold ↑ … and mind the soap.", W / 2, 392, 24, "#efeaff", "center", 600);
+}
+function drawFinish(now) {
+  drawSky(now);
+  // A quiet rooftop backdrop: apron, kerbs and the chequered line.
+  ctx.fillStyle = "#2a1b4d";
+  ctx.fillRect(0, H * 0.62, W, H * 0.38);
+  for (let i = 0; i < 16; i++) {
+    ctx.fillStyle = i % 2 ? "#14101f" : "#f8f4e8";
+    ctx.fillRect(i * W / 16, H - 46, W / 16, 46);
+  }
+  drawBannerAndFloaters(G.shot ? 0 : 1 / 60);
+  const sorted = updatePlaces();
+  const place = G.resultPlace || G.player.place;
+  ctx.save();
+  panel(W / 2 - 390, 52, 780, 560, 0.88);
+  const headline = place === 1 ? "🏆 CHAMPION OF THE ROOFTOPS!" :
+                   place <= 3 ? "ON THE PODIUM!" :
+                   place <= 5 ? "A FIGHTING FINISH" : "THE PIGEONS SEND THEIR REGARDS";
+  text(headline, W / 2, 104, 40, "#ffd166", "center", 900);
+  text("You finished " + ordinal(place) + " of 8  ·  " + fmtTime(G.player.finishMs) +
+       "  ·  best lap " + fmtTime(G.player.bestLapMs) + "  ·  ¢ " + G.player.coins,
+       W / 2, 148, 22, "#efeaff", "center", 600);
+  // Podium steps with the top three karts parked on them.
+  const podium = [sorted[1], sorted[0], sorted[2]];
+  const heights = [86, 128, 64];
+  podium.forEach(function (r, i) {
+    if (!r) return;
+    const cx = W / 2 + (i - 1) * 210;
+    const baseY = 430;
+    ctx.fillStyle = ["#c0c8d8", "#ffd166", "#e0a370"][i];
+    roundRect(cx - 82, baseY - heights[i], 164, heights[i], 10); ctx.fill();
+    text(String([2, 1, 3][i]), cx, baseY - heights[i] / 2, 44, "#221133", "center", 900);
+    const parked = Object.assign({}, r, { speed: 0, boostT: 0, spinT: 0, drift: 0 });
+    drawKart(cx, baseY - heights[i] - 6, 118, parked, now, false);
+    text(r.name, cx, baseY + 26, 17, r.player ? "#ffd166" : "#ffffff", "center");
+  });
+  // Full classification.
+  sorted.forEach(function (r, i) {
+    const col = i < 4 ? 0 : 1;
+    const x = W / 2 - 330 + col * 360;
+    const y = 492 + (i % 4) * 28;
+    ctx.fillStyle = r.def.body;
+    ctx.beginPath(); ctx.arc(x, y, 7, 0, TAU); ctx.fill();
+    text((i + 1) + ". " + r.name, x + 18, y + 1, 17,
+         r.player ? "#ffd166" : "#efeaff");
+    text(r.finished ? fmtTime(r.finishMs) : "racing…", x + 300, y + 1, 16,
+         "#cfc4ee", "right");
+  });
+  const pulse = 0.72 + 0.28 * Math.sin(now / 260);
+  ctx.globalAlpha = pulse;
+  text("PRESS ENTER TO RACE AGAIN", W / 2, 640, 26, "#ffffff", "center", 900);
+  ctx.restore();
+}
+
+/* ------------------------------- main loop ---------------------------- */
+let lastTs = 0;
+function frame(ts) {
+  requestAnimationFrame(frame);
+  const now = ts || performance.now();
+  let dt = Math.min(0.05, (now - lastTs) / 1000 || 0.016);
+  lastTs = now;
+  if (G.shot) dt = 0;   // staged screenshot scenes hold their pose
+  if (G.paused) {
+    drawSky(now); renderRoad(now); drawPlayerKart(now); drawHUD(now);
+    panel(W / 2 - 200, H / 2 - 70, 400, 140, 0.9);
+    text("PAUSED", W / 2, H / 2 - 22, 48, "#ffd166", "center", 900);
+    text("P to resume · R to restart · M sound", W / 2, H / 2 + 28, 19, "#efeaff", "center");
+    return;
+  }
+  if (G.mode === "title") {
+    // Idle animation: rivals bob on the grid, lanterns flicker.
+    for (const r of G.racers) r.wobble += dt * 2.4;
+    drawTitle(now);
+  } else if (G.mode === "countdown") {
+    G.countT += dt;
+    const step = 3 - Math.floor(G.countT);
+    if (step !== G.countStep) {
+      G.countStep = step;
+      if (step >= 0) AudioBox.beep(step === 0);
+      if (step === 0) {
+        G.mode = "race";
+        G.raceMs = 0;
+        for (const r of G.racers) r.lapStartMs = 0;
+        showBanner("GO!", "3 laps — first rat home takes the cheese", 1.4);
+      }
+    }
+    if (G.mode === "countdown") drawCountdown(now);
+    else { drawSky(now); renderRoad(now); drawPlayerKart(now); drawHUD(now); }
+  } else if (G.mode === "race") {
+    updateRace(dt);
+    G.shake = Math.max(0, G.shake - dt * 26);
+    drawSky(now);
+    renderRoad(now);
+    drawPlayerKart(now);
+    drawHUD(now);
+    drawBannerAndFloaters(dt);
+  } else if (G.mode === "finish") {
+    // Let the pack keep circulating behind the results.
+    for (const r of G.racers) if (!r.player) updateAI(r, dt);
+    G.player.speed = Math.max(0, G.player.speed - MAX_SPEED * 0.24 * dt);
+    advanceRacer(G.player, dt);
+    drawFinish(now);
+  }
+  // Test hooks: harmless in play, priceless in a headless playtest.
+  window.__game = {
+    mode: G.mode, place: G.player ? G.player.place : null,
+    lap: G.player ? lapOf(G.player) : null,
+    speed: G.player ? Math.round(G.player.speed) : 0,
+    total: G.player ? Math.round(G.player.total) : 0,
+    item: G.player ? G.player.item : null,
+    coins: G.player ? G.player.coins : 0,
+    raceMs: Math.round(G.raceMs), trackLen: TRACK_LEN,
+    racers: G.racers.map(function (r) {
+      return { name: r.name, place: r.place, total: Math.round(r.total),
+               finished: r.finished };
+    })
+  };
+}
+
+/* ------------------------- screenshot / test modes -------------------- */
+/* ?shot=race|title|boost|finish stages a deterministic scene so the
+   screenshots are real renders of this exact code. ?auto=1 lets the
+   autopilot drive a full race for automated playtesting. */
+function stageShot(kind) {
+  resetRace();
+  const p = G.player;
+  if (kind === "title") {
+    G.mode = "title";
+    G.camTotal = -2400;   // camera behind the whole grid
+    G.player.offset = 0;
+    return;
+  }
+  if (kind === "finish") {
+    G.mode = "finish";
+    G.raceMs = 52300;
+    const totals = [3.02, 2.99, 2.96, 2.9, 2.84, 2.79, 2.7, 2.62];
+    const order = updatePlaces();
+    G.racers.forEach(function (r, i) {
+      r.total = totals[i] * TRACK_LEN / 3 * 3 / 3 + (3 - i) * 10;
+      r.total = TRACK_LEN * (2.62 + i * 0.055);
+      r.finished = i >= 5;
+      r.finishMs = r.finished ? 52300 + (7 - i) * 1400 : null;
+      r.speed = 0;
+    });
+    // Player wins the staged shot; the classification must agree.
+    p.total = TRACK_LEN * 3 + 400;
+    p.finished = true;
+    p.finishMs = 52300;
+    p.bestLapMs = 16840;
+    p.coins = 23;
+    p.offset = 0;
+    const stagedOrder = updatePlaces();
+    stagedOrder.forEach(function (r, i) {
+      r.finished = i < 4;
+      r.finishMs = r.finished ? 52300 + i * 1300 : null;
+    });
+    updatePlaces();
+    G.resultPlace = p.place;
+    for (let i = 0; i < 6; i++)
+      burst(rr(160, W - 160), rr(80, 320),
+            pick(["#ffd166", "#ef476f", "#06d6a0", "#4cc9f0"]), 40, 320);
+    return;
+  }
+  // race / boost: mid-pack action on lap 2, crates and coins ahead.
+  G.mode = "race";
+  G.raceMs = 23800;
+  p.total = TRACK_LEN + 294 * SEG_LEN;   // crates and coins just ahead
+  p.offset = -0.18;
+  p.speed = MAX_SPEED * 0.93;
+  p.coins = 14;
+  p.bestLapMs = 16840;
+  p.item = kind === "boost" ? "chili" : "pigeon";
+  p.itemRollT = 0;
+  if (kind === "boost") p.boostT = 1.6;
+  const gaps = [-2600, -1500, -620, 0, 540, 1250, 2300, 3400];
+  const lanes = [0.45, -0.55, 0.28, -0.18, -0.5, 0.52, -0.3, 0.15];
+  G.racers.forEach(function (r, i) {
+    if (r.player) return;
+    r.total = p.total - gaps[i];
+    r.offset = lanes[i];
+    r.speed = MAX_SPEED * rr(0.86, 0.97);
+    if (i === 4) r.shieldT = 6;
+    if (i === 2) r.boostT = 1.2;
+  });
+  updatePlaces();
+  showBanner(kind === "boost" ? "CHILI BOOST!" : "LAP 2",
+             kind === "boost" ? "mind the pigeon" : "last lap 0:16.8", 3);
+  // A dropped soap slick ahead-left sells the item system in one frame.
+  slicks.push({ total: p.total + SEG_LEN * 9, offset: -0.55,
+                owner: G.racers[0], born: G.raceMs });
+}
+(function boot() {
+  const params = new URLSearchParams(window.location.search);
+  resetRace();
+  G.mode = "title";
+  G.camTotal = -2400;   // title camera sits behind the grid
+  G.player.offset = 0;
+  if (params.get("auto") === "1") {
+    G.auto = true;
+    startCountdown();
+    G.countT = 2.99;   // skip most of the lights for the playtest
+  }
+  const shot = params.get("shot");
+  if (shot) {
+    G.shot = shot;
+    stageShot(shot);
+    // Freeze a few frames of particles so the still feels alive.
+    for (let i = 0; i < 26; i++) {
+      const dt = 1 / 60;
+      for (const pt of G.particles) {
+        pt.t += dt; pt.x += pt.vx * dt; pt.y += pt.vy * dt; pt.vy += 620 * dt;
+      }
+    }
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
